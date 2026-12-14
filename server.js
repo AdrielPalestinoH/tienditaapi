@@ -36,7 +36,8 @@ const poolComercial = new Pool({
 
 // ✅ NUEVO: rutas de recepción de compras → /api/reception/...
 const receptionRoutes = require('./routes/reception.routes');
-app.use('/api/reception', receptionRoutes(poolComercial));
+// poolComercial → compras/precios | pool → existencia oficial (toma de inventario)
+app.use('/api/reception', receptionRoutes(poolComercial, pool));
 
 // --- 1. ESTADO DE LA CORRIDA ---
 app.get('/estado-corrida', async (req, res) => {
@@ -104,15 +105,50 @@ app.get('/consultar/:codigo/:almacen', async (req, res) => {
 });
 
 // --- 6. GUARDAR CAPTURA ---
+// ✅ MODIFICADO: si es_nuevo = true, también da de alta el producto en el catálogo (productos)
+//    para que en las siguientes tomas ya se reconozca.
 app.post('/guardar', async (req, res) => {
-    const { codigo, nombre, cantidad, almacen, usuario } = req.body;
+    const { codigo, nombre, cantidad, almacen, usuario, es_nuevo } = req.body;
+    const cod = String(codigo || '').trim();
+    const nom = String(nombre || '').trim();
+    if (!cod || !almacen || !(Number(cantidad) > 0))
+        return res.status(400).json({ error: 'Datos incompletos' });
+
+    const client = await pool.connect();
     try {
-        await pool.query(`
+        await client.query('BEGIN');
+
+        const corr = await client.query('SELECT id FROM corridas WHERE activa = TRUE ORDER BY id DESC LIMIT 1');
+        const idCorrida = corr.rows.length ? corr.rows[0].id : null;
+
+        // Alta en catálogo (solo si no existe ya ese código)
+        let altaCatalogo = false;
+        if (es_nuevo && nom) {
+            const ins = await client.query(`
+                INSERT INTO productos (codigo, nombre, id_corrida_alta, fecha_alta)
+                SELECT $1, $2, $3, NOW()
+                WHERE NOT EXISTS (SELECT 1 FROM productos WHERE codigo::text = $4)
+            `, [cod, nom, idCorrida, cod]);
+            altaCatalogo = ins.rowCount > 0;
+        }
+
+        // Siempre con el nombre del catálogo (el reporte agrupa por código + nombre)
+        const cat = await client.query('SELECT nombre FROM productos WHERE codigo::text = $1 LIMIT 1', [cod]);
+        const nombreFinal = cat.rows.length ? cat.rows[0].nombre : nom;
+
+        await client.query(`
             INSERT INTO inventario (codigo, nombre, cantidad, almacen, usuario, id_corrida)
-            VALUES ($1, $2, $3, $4, $5, (SELECT id FROM corridas WHERE activa = TRUE ORDER BY id DESC LIMIT 1))
-        `, [codigo, nombre, cantidad, almacen, usuario]);
-        res.json({ success: true });
-    } catch (err) { res.status(500).json({ error: err.message }); }
+            VALUES ($1, $2, $3, $4, $5, $6)
+        `, [cod, nombreFinal, cantidad, almacen, usuario, idCorrida]);
+
+        await client.query('COMMIT');
+        res.json({ success: true, alta_catalogo: altaCatalogo });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
 });
 
 // --- 7. BORRAR / RESETEAR ---
@@ -141,12 +177,12 @@ app.get('/exportar-csv/:id', async (req, res) => {
                 SUM(i.cantidad) as cantidad_total,
                 STRING_AGG(DISTINCT i.usuario, ', ') as usuarios_lista,
                 MAX(i.fecha) as fecha_final,
-                -- Si no existe en la tabla productos, es un NUEVO
-                CASE WHEN p.codigo IS NULL THEN 'SÍ' ELSE 'NO' END as es_nuevo
+                -- ✅ MODIFICADO: NUEVO si no está en el catálogo o si se dio de alta en ESTA toma
+                CASE WHEN p.codigo IS NULL OR p.id_corrida_alta = $1 THEN 'SÍ' ELSE 'NO' END as es_nuevo
             FROM inventario i
             LEFT JOIN productos p ON i.codigo = p.codigo
             WHERE i.id_corrida = $1
-            GROUP BY i.almacen, i.codigo, i.nombre, p.codigo
+            GROUP BY i.almacen, i.codigo, i.nombre, p.codigo, p.id_corrida_alta
             ORDER BY es_nuevo ASC, i.almacen ASC, i.nombre ASC
         `, [id]);
 
