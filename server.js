@@ -5,6 +5,8 @@ require('dotenv').config();
 
 const app = express();
 
+
+
 app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'OPTIONS'],
@@ -34,8 +36,21 @@ const poolComercial = new Pool({
     ssl: { rejectUnauthorized: false }
 });
 
+
+// En server.js de la API de inventario, justo DEBAJO de esta línea que ya tienes:
+//   app.use('/api/reception', receptionRoutes(poolComercial, pool));
+// agrega:
+
+const catalogRoutes = require('./routes/catalog.routes');
+app.use('/api/catalog', catalogRoutes(poolComercial, pool));
+
 // ✅ NUEVO: rutas de recepción de compras → /api/reception/...
 const receptionRoutes = require('./routes/reception.routes');
+
+
+const catalogRoutes = require('./routes/catalog.routes');
+app.use('/api/catalog', catalogRoutes(poolComercial, pool));
+
 // poolComercial → compras/precios | pool → existencia oficial (toma de inventario)
 app.use('/api/reception', receptionRoutes(poolComercial, pool));
 

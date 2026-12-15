@@ -1,14 +1,14 @@
-// routes/reception.routes.js  (pos-api)
+// routes/reception.routes.js  (API de inventario)
 // Recepción de compras desde la app móvil.
 //
 // Montaje en index.js / server.js:
 //   const receptionRoutes = require('./routes/reception.routes');
-//   app.use('/api/reception', receptionRoutes(pool));
+//   app.use('/api/reception', receptionRoutes(poolComercial, pool));
 
 const express = require('express');
 
 // ---- Convenciones (ajústalas si pos-compras usa otras) ----
-const MOVEMENT_TYPE  = 'purchase';   // inventory_movements.movement_type
+const MOVEMENT_TYPE  = 'compra';     // inventory_movements.movement_type (igual que POST /api/purchases de pos-api)
 const REFERENCE_TYPE = 'purchase';   // inventory_movements.reference_type
 const PROFIT_BASE    = 'cost';       // 'cost' = margen sobre costo | 'price' = margen sobre venta
 const TASAS_VALIDAS  = [0, 16];
@@ -17,7 +17,10 @@ const n = (v) => Number(v) || 0;
 const r2 = (v) => Math.round(v * 100) / 100;
 const r4 = (v) => Math.round(v * 10000) / 10000;
 
-module.exports = function receptionRoutes(pool) {
+// pool    → comercialdb (productos, proveedores, compras, precios)
+// poolInv → tienditabd  (toma de inventario: la existencia OFICIAL)
+module.exports = function receptionRoutes(pool, poolInv) {
+  if (!poolInv) throw new Error('receptionRoutes: falta el pool de tienditabd (inventario)');
   const router = express.Router();
 
   // ============================================================
@@ -49,13 +52,15 @@ module.exports = function receptionRoutes(pool) {
   });
 
   // ============================================================
-  // GET /api/reception/product/:sku?org_id=1&warehouse_id=1
-  // Producto + precio actual + proveedores + última compra + historial + existencia
+  // GET /api/reception/product/:sku?org_id=1&warehouse_id=1&almacen=NOMBRE
+  // Producto + precio actual + proveedores + última compra + historial
+  // + existencia OFICIAL (suma de la pestaña Inventario en la toma más reciente)
   // ============================================================
   router.get('/product/:sku', async (req, res) => {
     const sku = String(req.params.sku || '').trim();
     const orgId = Number(req.query.org_id) || 1;
     const warehouseId = Number(req.query.warehouse_id) || 1;
+    const almacen = String(req.query.almacen || '').trim();
     if (!sku) return res.status(400).json({ error: 'SKU requerido' });
 
     try {
@@ -64,7 +69,13 @@ module.exports = function receptionRoutes(pool) {
            FROM products WHERE sku = $1`,
         [sku]
       );
-      if (prod.rows.length === 0) return res.json({ exists: false, sku });
+      const inv = await stockInventario(poolInv, sku, almacen);
+
+      if (prod.rows.length === 0) {
+        // No está en comercialdb: si existe en el catálogo de Inventario, devolvemos su nombre
+        const nom = await poolInv.query('SELECT nombre FROM productos WHERE codigo::text = $1 LIMIT 1', [sku]);
+        return res.json({ exists: false, sku, nombre_inventario: nom.rows[0] ? nom.rows[0].nombre : null, inventory: inv });
+      }
 
       const p = prod.rows[0];
 
@@ -153,7 +164,9 @@ module.exports = function receptionRoutes(pool) {
           profit_pct: n(h.profit_pct),
           date: h.created_at,
         })),
-        stock: stock.rows[0] ? n(stock.rows[0].quantity) : 0,
+        stock: inv.cantidad,                                        // existencia OFICIAL (pestaña Inventario)
+        inventory: inv,                                             // { corrida_id, corrida_activa, almacen, cantidad }
+        stock_pos: stock.rows[0] ? n(stock.rows[0].quantity) : 0,  // existencia de comercialdb (informativa)
       });
     } catch (err) {
       console.error('[reception/product]', err);
@@ -168,17 +181,21 @@ module.exports = function receptionRoutes(pool) {
   // Body:
   // {
   //   org_id, warehouse_id, user_id,
+  //   almacen: 'NOMBRE',      // almacén de la pestaña Inventario (almacenes_app.nombre)
+  //   usuario: 'NOMBRE',      // usuario de la pestaña Inventario (usuarios_app.nombre)
   //   provider: { id } | { is_new: true, name, rfc },
   //   document_type: 'factura' | 'remision',
   //   document_ref: 'A-123' | null,
+  //   discount: { type: 'pct' | 'monto', value: 10 } | null,   // descuento sobre el total de la compra
   //   notes: null,
   //   items: [{
   //     sku, name, is_new,
   //     quantity,            // total de piezas
   //     boxes, pieces_per_box,
-  //     tax_rate,            // 0 | 16
+  //     tax_rate,            // IVA del COSTO: 0 | 16 (en remisión siempre 0)
+  //     sale_tax_rate,       // IVA del producto en la VENTA: 0 | 16 (si falta, se usa tax_rate)
   //     unit_cost,           // costo por pieza TAL COMO LO COBRA el proveedor (con IVA si tax_rate > 0)
-  //     price_with_tax       // precio de venta por pieza (con IVA si tax_rate > 0)
+  //     price_with_tax       // PRECIO FINAL de venta por pieza (lo que se cobra en caja; NO se le suma IVA)
   //   }]
   // }
   // ============================================================
@@ -187,6 +204,8 @@ module.exports = function receptionRoutes(pool) {
     const orgId = Number(b.org_id) || 1;
     const warehouseId = Number(b.warehouse_id) || 1;
     const userId = b.user_id ? Number(b.user_id) : null;
+    const almacen = String(b.almacen || '').trim();
+    const usuarioInv = `RECEPCIÓN - ${String(b.usuario || 'APP').trim()}`;
     const docType = b.document_type;
     const items = Array.isArray(b.items) ? b.items : [];
 
@@ -197,6 +216,8 @@ module.exports = function receptionRoutes(pool) {
       return res.status(400).json({ error: 'Proveedor inválido' });
     if (items.length === 0)
       return res.status(400).json({ error: 'La recepción no tiene productos' });
+    if (!almacen)
+      return res.status(400).json({ error: 'Falta el almacén' });
 
     const skus = new Set();
     const lineas = [];
@@ -205,7 +226,10 @@ module.exports = function receptionRoutes(pool) {
       const qty = parseInt(it.quantity, 10);
       const unitCost = n(it.unit_cost);
       const price = n(it.price_with_tax);
-      let tasa = docType === 'remision' ? 0 : n(it.tax_rate);
+      // IVA del costo: factura → el indicado (16 por defecto); remisión → 0
+      const tasa = docType === 'remision' ? 0 : (it.tax_rate == null ? 16 : n(it.tax_rate));
+      // IVA del producto al venderlo (en remisión puede ser 16)
+      const tasaVenta = it.sale_tax_rate == null ? tasa : n(it.sale_tax_rate);
 
       if (!sku) return res.status(400).json({ error: `Producto ${i + 1}: SKU vacío` });
       if (skus.has(sku)) return res.status(400).json({ error: `SKU repetido: ${sku}` });
@@ -214,13 +238,17 @@ module.exports = function receptionRoutes(pool) {
       if (!(unitCost > 0)) return res.status(400).json({ error: `${sku}: costo inválido` });
       if (!(price > 0)) return res.status(400).json({ error: `${sku}: precio de venta inválido` });
       if (!TASAS_VALIDAS.includes(tasa)) return res.status(400).json({ error: `${sku}: tasa de IVA inválida` });
+      if (!TASAS_VALIDAS.includes(tasaVenta)) return res.status(400).json({ error: `${sku}: tasa de IVA de venta inválida` });
 
       // El servidor recalcula todo; no confía en los montos del cliente
-      const f = 1 + tasa / 100;
-      const costNoTax = unitCost / f;
-      const priceNoTax = price / f;
-      const profit = priceNoTax - costNoTax;
-      const base = PROFIT_BASE === 'price' ? priceNoTax : costNoTax;
+      // - El IVA solo se descuenta del COSTO (factura con IVA).
+      // - El precio de venta es el precio final: se guarda tal cual en price_with_tax (lo que cobra el POS).
+      //   price_no_tax es solo el desglose informativo para facturación.
+      // - Utilidad = precio de venta − costo sin IVA.
+      const costNoTax = unitCost / (1 + tasa / 100);
+      const priceNoTax = price / (1 + tasaVenta / 100);
+      const profit = price - costNoTax;
+      const base = PROFIT_BASE === 'price' ? price : costNoTax;
       const boxes = parseInt(it.boxes, 10) || 0;
       const ppb = parseInt(it.pieces_per_box, 10) || 1;
 
@@ -231,6 +259,7 @@ module.exports = function receptionRoutes(pool) {
         qty, boxes, ppb,
         loosePieces: boxes > 0 ? Math.max(qty - boxes * ppb, 0) : qty,
         tasa,
+        tasaVenta,
         costNoTax: r4(costNoTax),
         boxCostNoTax: boxes > 0 ? r2(costNoTax * ppb) : null,
         subtotal: r2(costNoTax * qty),
@@ -243,12 +272,33 @@ module.exports = function receptionRoutes(pool) {
     }
 
     const subtotal = r2(lineas.reduce((a, l) => a + l.subtotal, 0));
-    const total = r2(lineas.reduce((a, l) => a + l.subtotalWithTax, 0));
-    const taxTotal = r2(total - subtotal);
+    const totalBruto = r2(lineas.reduce((a, l) => a + l.subtotalWithTax, 0));
+    const taxTotal = r2(totalBruto - subtotal);
+
+    // ✅ NUEVO: descuento sobre el total de la compra (lo que se paga al proveedor)
+    let discountType = null, discountValue = 0, discountAmount = 0;
+    if (b.discount && n(b.discount.value) > 0) {
+      discountType = b.discount.type === 'monto' ? 'monto' : 'pct';
+      discountValue = r2(n(b.discount.value));
+      if (discountType === 'pct' && discountValue > 100)
+        return res.status(400).json({ error: 'El descuento no puede ser mayor a 100%' });
+      discountAmount = discountType === 'pct'
+        ? r2(totalBruto * discountValue / 100)
+        : Math.min(discountValue, totalBruto);
+    }
+    const total = r2(totalBruto - discountAmount);
 
     const client = await pool.connect();
+    const invClient = await poolInv.connect();
     try {
       await client.query('BEGIN');
+      await invClient.query('BEGIN');
+
+      // Toma de inventario más reciente (activa o la última cerrada): ahí vive la existencia oficial
+      const corr = await invClient.query('SELECT id FROM corridas ORDER BY id DESC LIMIT 1');
+      if (corr.rows.length === 0)
+        throw httpError(409, 'No hay ninguna toma de inventario registrada. Inicia una en la pestaña Inventario.');
+      const corridaId = corr.rows[0].id;
 
       // ---------- 1. Proveedor ----------
       let providerId;
@@ -273,12 +323,14 @@ module.exports = function receptionRoutes(pool) {
       // ---------- 2. Cabecera de la compra ----------
       const pur = await client.query(
         `INSERT INTO purchases (org_id, provider_id, warehouse_id, total, subtotal, tax_total,
-                                purchase_type, folio, notes, user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                purchase_type, folio, notes, user_id,
+                                total_before_discount, discount_type, discount_value, discount_amount)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING id, purchase_date`,
         [orgId, providerId, warehouseId, total, subtotal, taxTotal, docType,
          b.document_ref ? String(b.document_ref).trim() : null,
-         b.notes || 'Recepción desde app móvil', userId]
+         b.notes || 'Recepción desde app móvil', userId,
+         totalBruto, discountType, discountValue, discountAmount]
       );
       const purchaseId = pur.rows[0].id;
 
@@ -323,10 +375,10 @@ module.exports = function receptionRoutes(pool) {
         // 3d. Precio histórico (cada recepción agrega un registro)
         await client.query(
           `INSERT INTO product_prices
-             (org_id, sku, cost_no_tax, price_no_tax, price_with_tax, tax_rate,
+             (org_id, sku, provider_id, cost_no_tax, price_no_tax, price_with_tax, tax_rate,
               profit, profit_pct, created_by, notes)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [orgId, l.sku, r2(l.costNoTax), l.priceNoTax, l.priceWithTax, l.tasa,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [orgId, l.sku, providerId, r2(l.costNoTax), l.priceNoTax, l.priceWithTax, l.tasaVenta,
            l.profit, l.profitPct, userId, `Recepción compra #${purchaseId}`]
         );
 
@@ -375,28 +427,149 @@ module.exports = function receptionRoutes(pool) {
            `${docType === 'factura' ? 'Factura' : 'Remisión'} ${b.document_ref || ''}`.trim()]
         );
 
-        resultado.push({ sku: l.sku, product_id: productId, quantity: l.qty, stock_after: after });
+        // 3h. EXISTENCIA OFICIAL: se suma en la toma de inventario (tienditabd)
+        const invAntes = await invClient.query(
+          `SELECT COALESCE(SUM(cantidad), 0) AS total FROM inventario
+            WHERE codigo::text = $1 AND almacen = $2 AND id_corrida = $3`,
+          [l.sku, almacen, corridaId]
+        );
+        // Mismo nombre que ya usa la toma de inventario (el reporte CSV agrupa por código + nombre)
+        const nomInv = await invClient.query(
+          `SELECT COALESCE(
+             (SELECT nombre FROM inventario WHERE codigo::text = $1 ORDER BY fecha DESC NULLS LAST LIMIT 1),
+             (SELECT nombre FROM productos  WHERE codigo::text = $1 LIMIT 1)
+           ) AS nombre`,
+          [l.sku]
+        );
+        const productName = nomInv.rows[0].nombre
+          || l.name
+          || (await client.query('SELECT name FROM products WHERE id = $1', [productId])).rows[0].name;
+        // ✅ NUEVO: el producto también queda en el catálogo de Inventario (tienditabd.productos)
+        //    para que en las tomas de inventario ya se reconozca. Si ya existe, no se toca.
+        await invClient.query(
+          `INSERT INTO productos (codigo, nombre) VALUES ($1, $2)
+           ON CONFLICT (codigo) DO NOTHING`,
+          [l.sku, productName]
+        );
+
+        await invClient.query(
+          `INSERT INTO inventario (codigo, nombre, cantidad, almacen, usuario, id_corrida)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [l.sku, productName, l.qty, almacen, usuarioInv, corridaId]
+        );
+        const invDespues = n(invAntes.rows[0].total) + l.qty;
+
+        resultado.push({ sku: l.sku, product_id: productId, quantity: l.qty, stock_after: invDespues, stock_pos_after: after });
       }
 
       await client.query('COMMIT');
+      await invClient.query('COMMIT');
       res.json({
         success: true,
         purchase_id: purchaseId,
+        corrida_id: corridaId,
         provider_id: providerId,
-        subtotal, tax_total: taxTotal, total,
+        subtotal, tax_total: taxTotal,
+        total_before_discount: totalBruto,
+        discount_type: discountType, discount_value: discountValue, discount_amount: discountAmount,
+        total,
         items: resultado,
       });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      await invClient.query('ROLLBACK').catch(() => {});
       console.error('[reception POST]', err);
       res.status(err.status || 500).json({ error: err.status ? err.message : 'Error al registrar la recepción' });
     } finally {
       client.release();
+      invClient.release();
+    }
+  });
+
+  // ============================================================
+  // ✅ NUEVO: Sincronizar catálogos (una vez, o cuando quieras)
+  //
+  // GET  /api/reception/sync-catalogo?org_id=1  → solo REVISA (no cambia nada)
+  // POST /api/reception/sync-catalogo?org_id=1  → copia a tienditabd.productos los productos
+  //                                                de comercialdb que Inventario aún no conoce
+  // ============================================================
+  async function compararCatalogos(orgId) {
+    const comercial = await pool.query(
+      `SELECT p.sku, p.name
+         FROM products p
+         JOIN organization_products op ON op.product_id = p.id AND op.org_id = $1 AND op.is_active = TRUE`,
+      [orgId]
+    );
+    const inv = await poolInv.query('SELECT codigo, nombre FROM productos');
+    const enInventario = new Set(inv.rows.map(r => String(r.codigo).trim()));
+    const enComercial = new Set(comercial.rows.map(r => String(r.sku).trim()));
+
+    const faltanEnInventario = comercial.rows.filter(r => !enInventario.has(String(r.sku).trim()));
+    const soloEnInventario = inv.rows.filter(r => !enComercial.has(String(r.codigo).trim()));
+    return { faltanEnInventario, soloEnInventario };
+  }
+
+  router.get('/sync-catalogo', async (req, res) => {
+    const orgId = Number(req.query.org_id) || 1;
+    try {
+      const { faltanEnInventario, soloEnInventario } = await compararCatalogos(orgId);
+      res.json({
+        faltan_en_inventario: faltanEnInventario.length,
+        solo_en_inventario: soloEnInventario.length,
+        // muestra para revisar
+        ejemplo_faltan_en_inventario: faltanEnInventario.slice(0, 50).map(r => ({ codigo: r.sku, nombre: r.name })),
+        ejemplo_solo_en_inventario: soloEnInventario.slice(0, 50),
+      });
+    } catch (err) {
+      console.error('[sync-catalogo GET]', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/sync-catalogo', async (req, res) => {
+    const orgId = Number(req.query.org_id || (req.body && req.body.org_id)) || 1;
+    try {
+      const { faltanEnInventario, soloEnInventario } = await compararCatalogos(orgId);
+      let insertados = 0;
+      if (faltanEnInventario.length) {
+        const r = await poolInv.query(
+          `INSERT INTO productos (codigo, nombre)
+           SELECT * FROM unnest($1::varchar[], $2::varchar[])
+           ON CONFLICT (codigo) DO NOTHING`,
+          [faltanEnInventario.map(x => String(x.sku).trim()), faltanEnInventario.map(x => x.name)]
+        );
+        insertados = r.rowCount;
+      }
+      res.json({
+        success: true,
+        copiados_a_inventario: insertados,
+        // Estos existen solo en Inventario: no se pasan al POS porque no tienen precio.
+        // Entrarán al POS cuando se reciban por Recepción.
+        solo_en_inventario: soloEnInventario.length,
+      });
+    } catch (err) {
+      console.error('[sync-catalogo POST]', err);
+      res.status(500).json({ error: err.message });
     }
   });
 
   return router;
 };
+
+// Existencia oficial = suma de lo capturado en la pestaña Inventario para ese código y almacén,
+// en la toma (corrida) más reciente.
+async function stockInventario(db, codigo, almacen) {
+  const c = await db.query('SELECT id, activa FROM corridas ORDER BY id DESC LIMIT 1');
+  if (c.rows.length === 0) return { corrida_id: null, corrida_activa: false, almacen, cantidad: 0 };
+  const { id, activa } = c.rows[0];
+  if (!almacen) return { corrida_id: id, corrida_activa: !!activa, almacen, cantidad: 0 };
+  const s = await db.query(
+    `SELECT COALESCE(SUM(cantidad), 0) AS total FROM inventario
+      WHERE codigo::text = $1 AND almacen = $2 AND id_corrida = $3`,
+    [codigo, almacen, id]
+  );
+  return { corrida_id: id, corrida_activa: !!activa, almacen, cantidad: Number(s.rows[0].total) || 0 };
+}
 
 function httpError(status, message) {
   const e = new Error(message);
